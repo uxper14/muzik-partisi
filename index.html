@@ -3040,7 +3040,7 @@
       return buf;
     }
 
-    // Enstrüman tipine göre gerçekçi fiziksel/harmonik ses sentezi (dinamik filtre + transient + gövde rezonansı)
+    // Enstrüman tipine göre ses kaynaklarını kurar; zarf (env) bilgisini döndürür
     function buildMelodicVoice(ctx, dest, type, f, now, detuneCents = 0) {
       const sources = [];
       const osc = (wave, freq, gain, cents = 0, target = dest) => {
@@ -3067,37 +3067,15 @@
         sources.push(l);
         return l;
       };
-      const biquad = (kind, freq, q = 1, target = dest, gainDb = 0) => {
+      const biquad = (kind, freq, q = 1, target = dest) => {
         const b = ctx.createBiquadFilter();
         b.type = kind;
-        b.frequency.setValueAtTime(Math.min(18000, Math.max(25, freq)), now);
+        b.frequency.setValueAtTime(Math.min(18000, Math.max(30, freq)), now);
         b.Q.value = q;
-        if (gainDb) b.gain.value = gainDb;
         b.connect(target);
         return b;
       };
-      // Dinamik parlaklık zarfı: vuruş anında açılır, sönümlenirken doğal olarak koyulaşır
-      const dynLp = (startF, endF, decayT, q = 0.85, target = dest) => {
-        const lp = biquad("lowpass", startF, q, target);
-        lp.frequency.setValueAtTime(Math.min(18000, Math.max(40, startF)), now);
-        lp.frequency.exponentialRampToValueAtTime(Math.min(18000, Math.max(40, endF)), now + Math.max(0.03, decayT));
-        return lp;
-      };
-      // Kısa mekanik vurgu / çekiç / mızrap / nefes atağı
-      const transient = (dur, centerFreq, q, peakGain, target = dest, kind = "bandpass") => {
-        const n = ctx.createBufferSource();
-        n.buffer = createNoiseBuffer(ctx, dur, 2);
-        const filt = biquad(kind, centerFreq, q, target);
-        const g = ctx.createGain();
-        g.gain.setValueAtTime(0.0001, now);
-        g.gain.linearRampToValueAtTime(peakGain, now + 0.002);
-        g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-        filt.disconnect();
-        n.connect(filt).connect(g).connect(target);
-        n.start(now);
-        sources.push(n);
-      };
-      const fm = (ratio, index, decayT, target, carrierWave = "sine", gain = 1, endRatio = 0.06) => {
+      const fm = (ratio, index, decayT, target, carrierWave = "sine", gain = 1) => {
         const car = ctx.createOscillator();
         const mod = ctx.createOscillator();
         const modGain = ctx.createGain();
@@ -3107,13 +3085,12 @@
         car.frequency.setValueAtTime(f, now);
         mod.frequency.setValueAtTime(f * ratio, now);
         modGain.gain.setValueAtTime(f * index, now);
-        modGain.gain.exponentialRampToValueAtTime(Math.max(0.01, f * index * endRatio), now + decayT);
+        modGain.gain.exponentialRampToValueAtTime(Math.max(0.01, f * index * 0.08), now + decayT);
         cg.gain.value = gain;
         mod.connect(modGain).connect(car.frequency);
         car.connect(cg).connect(target);
         car.start(now); mod.start(now);
         sources.push(car, mod);
-        return { car, mod, modGain, cg };
       };
       const noise = (dur, target, gain = 1) => {
         const n = ctx.createBufferSource();
@@ -3126,272 +3103,203 @@
         sources.push(n);
         return g;
       };
-      const ks = (seconds, damping, gain, target = dest, brightness = 0.5) => {
+      const ks = (seconds, damping, gain, target = dest) => {
         const src = ctx.createBufferSource();
-        src.buffer = getKarplusBuffer(ctx, f, seconds, damping, brightness);
+        src.buffer = getKarplusBuffer(ctx, f, seconds, damping, 0.5);
         const g = ctx.createGain();
         g.gain.value = gain;
         src.connect(g).connect(target);
         src.start(now);
         sources.push(src);
       };
-
       const dc = detuneCents;
-      // Notalar yükseldikçe sönüm süresi doğal olarak kısalır (akustik fizik)
-      const pitchScale = Math.max(0.45, Math.min(1.45, Math.pow(261.63 / Math.max(40, f), 0.32)));
-      let env = { attack: 0.006, peak: 0.28, decay: 0.6, sustain: 0.5, release: 0.3 };
+      let env = { attack: 0.006, peak: 0.26, decay: 0.6, sustain: 0.5, release: 0.3 };
 
       switch (type) {
         case "piano": {
-          // Kuyruklu Piyano: 3 telli unison + inharmonik üst doğuşkanlar + keçe çekiç darbesi + ses tahtası gövdesi
-          const body = biquad("peaking", 260, 1.1, dest, 3.5);
-          const lp = dynLp(Math.min(11000, f * 14), Math.min(2600, f * 3.2), 1.3 * pitchScale, 0.75, body);
-          osc("triangle", f, 0.44, -2.5 - dc * 0.12, lp);
-          osc("sine", f, 0.42, 2.5 + dc * 0.12, lp);
-          const h2 = osc("sine", f * 2.0018, 0.24, 0, lp);
-          const h3 = osc("sine", f * 3.005, 0.12, 0, lp);
-          const h4 = osc("sine", f * 4.012, 0.06, 0, lp);
-          h2.g.gain.exponentialRampToValueAtTime(0.015, now + 0.95 * pitchScale);
-          h3.g.gain.exponentialRampToValueAtTime(0.004, now + 0.55 * pitchScale);
-          h4.g.gain.exponentialRampToValueAtTime(0.001, now + 0.3 * pitchScale);
-          // Keçe çekiç tıkırtısı
-          transient(0.022, Math.min(4800, f * 5.5), 2.2, 0.16, body);
-          env = { attack: 0.003, peak: 0.34, decay: 1.55 * pitchScale, sustain: 0.08, release: 0.38 };
+          // Kuyruklu piyano: sine + triangle karışımı, kısa decay
+          osc("sine", f, 0.62, -dc * 0.15);
+          osc("triangle", f, 0.32, dc * 0.15);
+          osc("sine", f * 2, 0.14);
+          osc("sine", f * 3, 0.05);
+          env = { attack: 0.004, peak: 0.3, decay: 1.1, sustain: 0.12, release: 0.35 };
           break;
         }
         case "upright": {
-          // Akustik Duvar Piyanosu: daha sıcak, hafif honky-tonk çift tel + ahşap gövde
-          const wood = biquad("peaking", 340, 1.4, dest, 4.5);
-          const lp = dynLp(Math.min(7200, f * 9), Math.min(1800, f * 2.5), 1.0 * pitchScale, 0.85, wood);
-          osc("triangle", f, 0.48, -5.5 - dc * 0.18, lp);
-          osc("triangle", f, 0.38, 5.5 + dc * 0.18, lp);
-          const h2 = osc("sine", f * 2.003, 0.18, 0, lp);
-          h2.g.gain.exponentialRampToValueAtTime(0.01, now + 0.7 * pitchScale);
-          transient(0.026, Math.min(3400, f * 4.2), 1.8, 0.18, wood);
-          env = { attack: 0.004, peak: 0.33, decay: 1.15 * pitchScale, sustain: 0.06, release: 0.3 };
+          const lp = biquad("lowpass", Math.min(3200, f * 6), 0.7);
+          osc("triangle", f, 0.62, -dc * 0.2, lp);
+          osc("sine", f, 0.4, 0, lp);
+          osc("sine", f * 2.003, 0.12, 0, lp);
+          env = { attack: 0.005, peak: 0.3, decay: 0.8, sustain: 0.08, release: 0.3 };
           break;
         }
         case "epiano": {
-          // Rhodes Elektrik Piyano: çatal (tine) çanı + sıcak temel gövde + yumuşak stereo tremolo
-          const trem = ctx.createGain();
-          trem.gain.value = 0.92;
-          trem.connect(dest);
-          lfo(3.8, 0.09, trem.gain, 0.12);
-          const warm = biquad("peaking", 280, 1.0, trem, 3.0);
-          fm(1.0, 1.35, 0.42, warm, "sine", 0.52, 0.04);
-          // İnce metalik tine vuruşu (7. harmonik)
-          const tine = osc("sine", f * 7.0, 0.09, 0, warm);
-          tine.g.gain.exponentialRampToValueAtTime(0.0002, now + 0.11);
-          osc("sine", f, 0.48, -dc * 0.1, warm);
-          env = { attack: 0.004, peak: 0.33, decay: 1.95 * pitchScale, sustain: 0.16, release: 0.48 };
+          // Rhodes tipi FM: yumuşak çan tınısı
+          fm(1, 1.6, 0.6, dest, "sine", 0.6);
+          osc("sine", f, 0.35);
+          env = { attack: 0.004, peak: 0.3, decay: 1.6, sustain: 0.18, release: 0.45 };
           break;
         }
         case "eguitar": {
-          // Elektro Gitar: manyetik pickup karakteri + amfi kabin rezonansı + mızrap atağı
-          const cab = biquad("lowpass", 3400, 1.3, dest);
-          const mid = biquad("peaking", 950, 1.4, cab, 4.5);
           const shaper = ctx.createWaveShaper();
-          shaper.curve = createDriveCurve(24);
-          shaper.connect(mid);
+          shaper.curve = createDriveCurve(30);
+          const lp = biquad("lowpass", 2600, 1.2);
+          shaper.connect(lp);
           const pre = ctx.createGain();
-          pre.gain.value = 0.85;
+          pre.gain.value = 0.8;
           pre.connect(shaper);
-          ks(2.8, 0.9975, 0.95, pre, 0.72);
-          osc("sawtooth", f, 0.07, dc * 0.25, pre);
-          transient(0.016, 2600, 2.5, 0.14, mid);
-          env = { attack: 0.002, peak: 0.31, decay: 1.9 * pitchScale, sustain: 0.24, release: 0.26 };
+          ks(2.4, 0.997, 0.9, pre);
+          osc("sawtooth", f, 0.08, dc * 0.3, pre);
+          env = { attack: 0.003, peak: 0.3, decay: 1.6, sustain: 0.3, release: 0.25 };
           break;
         }
         case "guitar": {
-          // Akustik Gitar: naylon/çelik tel Karplus-Strong + ahşap gövde rezonansı (110Hz & 230Hz) + mızrap sesi
-          const body1 = biquad("peaking", 115, 2.2, dest, 5.0);
-          const body2 = biquad("peaking", 240, 1.6, body1, 3.5);
-          const lp = dynLp(Math.min(8500, f * 12), Math.min(2400, f * 3.5), 1.1 * pitchScale, 0.7, body2);
-          ks(2.4, 0.9945, 1.05, lp, 0.56);
-          transient(0.014, 2900, 2.0, 0.15, body2);
-          env = { attack: 0.002, peak: 0.38, decay: 1.55 * pitchScale, sustain: 0, release: 0.22 };
+          // Akustik gitar: Karplus-Strong, hızlı decay
+          const body = biquad("peaking", 220, 1.1);
+          body.gain.value = 4;
+          ks(2.0, 0.994, 1.0, body);
+          env = { attack: 0.002, peak: 0.36, decay: 1.4, sustain: 0, release: 0.2 };
           break;
         }
         case "harp": {
-          // Klasik Arp: parmak ucu çekişi + uzun parlak tel sönümü + ahşap ses kutusu
-          const box = biquad("peaking", 310, 1.3, dest, 3.0);
-          const lp = dynLp(Math.min(9000, f * 13), Math.min(2200, f * 3.0), 1.8 * pitchScale, 0.65, box);
-          ks(3.2, 0.9982, 0.95, lp, 0.42);
-          osc("sine", f, 0.16, 0, box);
-          env = { attack: 0.004, peak: 0.36, decay: 2.5 * pitchScale, sustain: 0, release: 0.45 };
+          const lp = biquad("lowpass", Math.min(6000, f * 8), 0.6);
+          ks(2.8, 0.998, 0.85, lp);
+          osc("sine", f, 0.12, 0, lp);
+          env = { attack: 0.003, peak: 0.34, decay: 2.2, sustain: 0, release: 0.4 };
           break;
         }
         case "strings":
         case "cello": {
-          // Keman / Çello: yay sürtünme sesi + 3 kemanlı topluluk (ensemble detune) + ahşap gövde formantları + geç vibrato
+          // Keman/çello: sawtooth + lowpass, gecikmeli vibrato ile yaylı tını
           const isCello = type === "cello";
           const base = isCello ? f * 0.5 : f;
-          const bodyLow = biquad("peaking", isCello ? 185 : 290, 2.0, dest, 4.5);
-          const bodyAir = biquad("peaking", isCello ? 920 : 2400, 1.6, bodyLow, 2.5);
-          const lp = dynLp(isCello ? 1100 : 2100, isCello ? 2100 : 4200, 0.22, 0.9, bodyAir);
-          const a = osc("sawtooth", base, 0.34, -11 - dc * 0.25, lp);
-          const b = osc("sawtooth", base, 0.34, 0, lp);
-          const c = osc("sawtooth", base, 0.32, 11 + dc * 0.25, lp);
-          lfo(5.5, base * 0.0065, a.o.frequency, 0.28);
-          lfo(5.1, base * 0.0055, b.o.frequency, 0.32);
-          lfo(5.8, base * 0.0065, c.o.frequency, 0.26);
-          // Yay reçine sürtünme dokusu
-          const bowBp = biquad("bandpass", isCello ? 1200 : 2800, 2.2, bodyAir);
-          noise(0.9, bowBp, 0.032);
-          env = { attack: isCello ? 0.13 : 0.095, peak: 0.27, decay: 0.35, sustain: 0.86, release: 0.38 };
+          const lp = biquad("lowpass", isCello ? 1500 : 3000, 1.0);
+          const a = osc("sawtooth", base, 0.48, -9 - dc * 0.3, lp);
+          const b = osc("sawtooth", base, 0.42, 9 + dc * 0.3, lp);
+          lfo(5.6, base * 0.006, a.o.frequency, 0.25);
+          lfo(5.3, base * 0.006, b.o.frequency, 0.25);
+          env = { attack: isCello ? 0.12 : 0.09, peak: 0.24, decay: 0.3, sustain: 0.85, release: 0.35 };
           break;
         }
         case "flute": {
-          // Yan Flüt: saf temel + hafif 2. oktav + ağızlık hava türbülansı + doğal vibrato
-          const airHp = biquad("highpass", 450, 0.7, dest);
-          const main = osc("sine", f, 0.74, 0, airHp);
-          const oct = osc("sine", f * 2, 0.13, 0, airHp);
-          // Başlangıç üfleme geçişinde 2. harmonik kısa süre daha belirgin olur (overblow)
-          oct.g.gain.setValueAtTime(0.24, now);
-          oct.g.exponentialRampToValueAtTime(0.11, now + 0.12);
-          lfo(5.1, f * 0.0055, main.o.frequency, 0.26);
-          const bp = biquad("bandpass", Math.min(8500, f * 2.1), 2.4, airHp);
-          noise(0.9, bp, 0.065);
-          transient(0.055, Math.min(7000, f * 2.4), 1.8, 0.09, airHp);
-          env = { attack: 0.065, peak: 0.3, decay: 0.28, sustain: 0.9, release: 0.24 };
+          // Flüt: sine + hafif nefes noise'u, yumuşak, uzun sustain
+          const main = osc("sine", f, 0.75);
+          osc("sine", f * 2, 0.1);
+          lfo(5.0, f * 0.004, main.o.frequency, 0.3);
+          const bp = biquad("bandpass", Math.min(9000, f * 2), 1.6);
+          noise(0.8, bp, 0.07);
+          env = { attack: 0.07, peak: 0.27, decay: 0.3, sustain: 0.9, release: 0.25 };
           break;
         }
         case "clarinet": {
-          // Klarnet: silindirik boru (yalnızca 1., 3., 5., 7. tek harmonikler) + sıcak ahşap gövde
-          const wood = biquad("peaking", 1150, 1.5, dest, 3.0);
-          const lp = dynLp(Math.min(3400, f * 6.5), Math.min(2200, f * 4.2), 0.18, 0.85, wood);
-          const r1 = osc("sine", f, 0.62, 0, lp);
-          osc("sine", f * 3, 0.26, dc * 0.08, lp);
-          osc("sine", f * 5, 0.12, -dc * 0.08, lp);
-          osc("sine", f * 7, 0.05, 0, lp);
-          lfo(4.7, f * 0.0038, r1.o.frequency, 0.34);
-          transient(0.03, 1800, 2.2, 0.06, wood);
-          env = { attack: 0.038, peak: 0.29, decay: 0.25, sustain: 0.86, release: 0.19 };
+          // Klarnet: kare dalga (tek harmonikler) + lowpass
+          const lp = biquad("lowpass", Math.min(2400, f * 5), 0.9);
+          osc("square", f, 0.42, dc * 0.1, lp);
+          osc("sine", f, 0.3, 0, lp);
+          env = { attack: 0.035, peak: 0.24, decay: 0.3, sustain: 0.85, release: 0.18 };
           break;
         }
         case "brass": {
-          // Trompet: pirinç parlama zarfı (lip buzz -> pirinç parlaklığı) + zil rezonansı
-          const bell = biquad("peaking", 1350, 1.8, dest, 4.5);
-          const lp = biquad("lowpass", 650, 1.1, bell);
-          lp.frequency.setValueAtTime(650, now);
-          lp.frequency.exponentialRampToValueAtTime(Math.min(7800, f * 9.5), now + 0.075);
-          lp.frequency.exponentialRampToValueAtTime(Math.min(4800, f * 6.0), now + 0.35);
-          const a = osc("sawtooth", f, 0.52, -3.5, lp);
-          const b = osc("square", f, 0.28, 3.5 + dc * 0.15, lp);
-          lfo(5.4, f * 0.0045, a.o.frequency, 0.32);
-          lfo(5.4, f * 0.0045, b.o.frequency, 0.32);
-          env = { attack: 0.032, peak: 0.31, decay: 0.25, sustain: 0.82, release: 0.16 };
+          // Trompet: square + bandpass, parlak; filtre süpürmesi ile "blat"
+          const bp = biquad("bandpass", Math.min(5000, f * 3), 0.9);
+          const lp = biquad("lowpass", 900, 0.8, bp);
+          lp.frequency.exponentialRampToValueAtTime(Math.min(7000, f * 8), now + 0.06);
+          osc("square", f, 0.5, -4, lp);
+          osc("sawtooth", f, 0.4, 4 + dc * 0.2, lp);
+          const dry = ctx.createGain();
+          dry.gain.value = 0.35;
+          dry.connect(dest);
+          lp.connect(dry);
+          env = { attack: 0.035, peak: 0.3, decay: 0.25, sustain: 0.8, release: 0.15 };
           break;
         }
         case "sax": {
-          // Saksafon: konik boru (tüm harmonikler) + vokal formantları + kamış nefes dokusu
+          // Saksafon: sawtooth + iki formant bandpass + vibrato
           const sum = ctx.createGain();
           sum.connect(dest);
-          const f1 = biquad("bandpass", 540, 2.8, sum);
-          const f2 = biquad("bandpass", 1480, 3.4, sum);
-          const lp = dynLp(Math.min(4600, f * 7.5), Math.min(3100, f * 5.0), 0.3, 0.85, sum);
+          const f1 = biquad("bandpass", 520, 3.2, sum);
+          const f2 = biquad("bandpass", 1450, 4.0, sum);
+          const lp = biquad("lowpass", Math.min(4200, f * 7), 0.7, sum);
           const pre = ctx.createGain();
           pre.gain.value = 1;
           pre.connect(f1); pre.connect(f2); pre.connect(lp);
-          const s1 = osc("sawtooth", f, 0.5, -4 - dc * 0.15, pre);
-          const s2 = osc("triangle", f, 0.26, 4 + dc * 0.15, pre);
-          lfo(4.9, f * 0.0055, s1.o.frequency, 0.3);
-          lfo(4.9, f * 0.0055, s2.o.frequency, 0.3);
-          const breath = biquad("bandpass", 2200, 2.0, sum);
-          noise(0.8, breath, 0.035);
-          env = { attack: 0.042, peak: 0.31, decay: 0.28, sustain: 0.84, release: 0.19 };
+          const s = osc("sawtooth", f, 0.55, dc * 0.2, pre);
+          lfo(4.8, f * 0.005, s.o.frequency, 0.35);
+          env = { attack: 0.04, peak: 0.3, decay: 0.3, sustain: 0.82, release: 0.18 };
           break;
         }
         case "marimba": {
-          // Marimba: gül ağacı çubuk (1:4:10 harmonik oranı) + sıcak tüp rezonatörü + yumuşak tokmak
-          const res = biquad("peaking", Math.max(120, f), 2.5, dest, 4.0);
-          osc("sine", f, 0.78, 0, res);
-          const h4 = osc("sine", f * 3.99, 0.26, 0, res);
-          h4.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.075);
-          const h10 = osc("sine", f * 9.8, 0.07, 0, res);
-          h10.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.025);
-          transient(0.015, Math.min(2600, f * 3.2), 2.5, 0.12, res);
-          env = { attack: 0.002, peak: 0.38, decay: 0.72 * pitchScale, sustain: 0, release: 0.16 };
+          osc("sine", f, 0.8);
+          const hi = osc("sine", f * 4, 0.22);
+          hi.g.gain.setValueAtTime(0.22, now);
+          hi.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.08);
+          env = { attack: 0.002, peak: 0.36, decay: 0.7, sustain: 0, release: 0.15 };
           break;
         }
         case "kalimba": {
-          // Kalimba: çelik dil (1 : 2.9 : 5.4 harmonikleri) + ahşap gövde rezonansı + başparmak tırnağı tıkı
-          const box = biquad("peaking", 290, 2.0, dest, 4.5);
-          osc("sine", f, 0.78, 0, box);
-          const h2 = osc("sine", f * 2.92, 0.2, 0, box);
-          h2.g.gain.exponentialRampToValueAtTime(0.0002, now + 0.22);
-          const h3 = osc("sine", f * 5.4, 0.14, 0, box);
-          h3.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.09);
-          transient(0.012, 3600, 3.0, 0.13, box);
-          env = { attack: 0.002, peak: 0.36, decay: 1.15 * pitchScale, sustain: 0, release: 0.22 };
+          osc("sine", f, 0.8);
+          const hi = osc("sine", f * 5.4, 0.18);
+          hi.g.gain.setValueAtTime(0.18, now);
+          hi.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.12);
+          env = { attack: 0.002, peak: 0.34, decay: 1.1, sustain: 0, release: 0.2 };
           break;
         }
         case "vibraphone": {
-          // Vibrafon: alüminyum bar + motorlu kelebek valf tremolo + yumuşak yün tokmak
+          // Vibrafon: FM metalik çan + tremolo, uzun ring-out
           const trem = ctx.createGain();
-          trem.gain.value = 0.82;
+          trem.gain.value = 0.8;
           trem.connect(dest);
-          lfo(5.2, 0.2, trem.gain, 0.06);
-          osc("sine", f, 0.62, -1.5, trem);
-          osc("sine", f, 0.22, 1.5, trem);
-          const h4 = osc("sine", f * 4.0, 0.16, 0, trem);
-          h4.g.gain.exponentialRampToValueAtTime(0.0003, now + 0.45);
-          fm(3.5, 0.65, 0.22, trem, "sine", 0.32, 0.02);
-          env = { attack: 0.004, peak: 0.32, decay: 3.1 * pitchScale, sustain: 0, release: 0.65 };
+          lfo(5.2, 0.22, trem.gain, 0.05);
+          fm(3.5, 0.9, 0.35, trem, "sine", 0.55);
+          osc("sine", f, 0.45, 0, trem);
+          osc("sine", f * 4, 0.05, 0, trem);
+          env = { attack: 0.003, peak: 0.3, decay: 3.2, sustain: 0, release: 0.6 };
           break;
         }
         case "organ": {
-          // Klasik Kilise Orgu: Principal + Oktav + Quint + Mixture boruları + hafif rüzgar sandığı
-          const hall = biquad("peaking", 420, 0.9, dest, 2.5);
-          [[0.5, 0.32], [1, 0.52], [1.498, 0.18], [2, 0.32], [2.996, 0.14], [4, 0.14], [6, 0.06]]
-            .forEach(([r, g], i) => osc("sine", f * r, g, (i % 2 ? 2.5 : -2.5), hall));
-          const wind = biquad("bandpass", 900, 1.2, hall);
-          noise(1.0, wind, 0.018);
-          env = { attack: 0.028, peak: 0.22, decay: 0.08, sustain: 0.98, release: 0.16 };
+          // Hammond tipi: drawbar sine harmonikleri, sürekli, hafif leslie tremolo
+          const trem = ctx.createGain();
+          trem.gain.value = 0.9;
+          trem.connect(dest);
+          lfo(6.4, 0.08, trem.gain, 0);
+          [[0.5, 0.35], [1, 0.55], [1.5, 0.18], [2, 0.3], [3, 0.14], [4, 0.12], [6, 0.05]]
+            .forEach(([r, g]) => osc("sine", f * r, g, 0, trem));
+          env = { attack: 0.012, peak: 0.2, decay: 0.05, sustain: 1.0, release: 0.08 };
           break;
         }
         case "accordion": {
-          // Akordeon: musette çift kamış (hafif akort farkı ile karakteristik titreşim) + körük gövdesi
-          const reeds = biquad("peaking", 1100, 1.4, dest, 3.5);
-          const lp = biquad("lowpass", 3200, 0.9, reeds);
-          osc("sawtooth", f, 0.3, -15 - dc * 0.2, lp);
-          osc("sawtooth", f, 0.3, 15 + dc * 0.2, lp);
-          osc("triangle", f * 0.5, 0.22, 0, lp);
-          osc("sine", f * 2, 0.1, 6, lp);
-          env = { attack: 0.045, peak: 0.26, decay: 0.2, sustain: 0.92, release: 0.13 };
+          const lp = biquad("lowpass", 2600, 1.0);
+          osc("sawtooth", f, 0.32, -13, lp);
+          osc("sawtooth", f, 0.32, 13, lp);
+          osc("square", f * 0.5, 0.16, 0, lp);
+          env = { attack: 0.05, peak: 0.24, decay: 0.2, sustain: 0.9, release: 0.12 };
           break;
         }
         case "bass": {
-          // Bas Gitar: parmak vuruşu (pluck transient) + yuvarlak alt gövde + tel parlaklığı sönümü
-          const sub = biquad("peaking", 95, 1.3, dest, 4.0);
-          const lp = dynLp(1450, 420, 0.38, 1.3, sub);
-          osc("sine", f, 0.72, 0, sub);
-          osc("triangle", f, 0.36, dc * 0.1, lp);
-          osc("sawtooth", f, 0.22, 0, lp);
-          transient(0.018, 1150, 2.2, 0.18, sub);
-          env = { attack: 0.004, peak: 0.38, decay: 0.85 * pitchScale, sustain: 0.42, release: 0.16 };
+          // Bas gitar: kalın sine + düşük frekanslı saw gövdesi
+          const lp = biquad("lowpass", 650, 1.2);
+          osc("sine", f, 0.8, 0, lp);
+          osc("triangle", f, 0.25, dc * 0.15, lp);
+          osc("sawtooth", f, 0.14, 0, lp);
+          env = { attack: 0.004, peak: 0.36, decay: 0.7, sustain: 0.45, release: 0.15 };
           break;
         }
         case "synth": {
-          // Analog Poly Synth: çift detune saw + sub osc + rezonanslı filtre süpürmesi
-          const lp = dynLp(750, 5600, 0.11, 5.2, dest);
-          lp.frequency.exponentialRampToValueAtTime(2200, now + 0.55);
-          osc("sawtooth", f, 0.38, -14 - dc * 0.3, lp);
-          osc("sawtooth", f, 0.38, 14 + dc * 0.3, lp);
-          osc("square", f * 0.5, 0.22, 0, lp);
-          env = { attack: 0.006, peak: 0.26, decay: 0.32, sustain: 0.8, release: 0.22 };
+          const lp = biquad("lowpass", 900, 6);
+          lp.frequency.exponentialRampToValueAtTime(5200, now + 0.12);
+          osc("sawtooth", f, 0.4, -15 - dc * 0.3, lp);
+          osc("sawtooth", f, 0.4, 15 + dc * 0.3, lp);
+          osc("square", f * 0.5, 0.2, 0, lp);
+          env = { attack: 0.006, peak: 0.24, decay: 0.3, sustain: 0.8, release: 0.2 };
           break;
         }
         case "musicbox": {
-          // Müzik Kutusu: ince çelik tarak dişleri + ahşap kutu rezonansı
-          const box = biquad("peaking", 520, 1.8, dest, 3.5);
-          osc("sine", f * 2, 0.58, 0, box);
-          const h3 = osc("sine", f * 3, 0.16, 2, box);
-          h3.g.gain.exponentialRampToValueAtTime(0.0002, now + 0.65);
-          const h6 = osc("sine", f * 6.08, 0.15, 0, box);
-          h6.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
-          transient(0.008, 5200, 3.5, 0.11, box);
-          env = { attack: 0.002, peak: 0.32, decay: 1.5 * pitchScale, sustain: 0, release: 0.32 };
+          osc("sine", f * 2, 0.6);
+          const h = osc("sine", f * 6.1, 0.14);
+          h.g.gain.setValueAtTime(0.14, now);
+          h.g.gain.exponentialRampToValueAtTime(0.0001, now + 0.25);
+          osc("sine", f * 3, 0.12);
+          env = { attack: 0.002, peak: 0.3, decay: 1.4, sustain: 0, release: 0.3 };
           break;
         }
         default: {
